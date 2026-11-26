@@ -1,0 +1,996 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Strudel Studio — Multi-Track Player</title>
+  <script>
+    // Hook AudioDestinationNode before Strudel initializes so Master Volume works smoothly in real-time
+    (function () {
+      const savedVol = parseFloat(localStorage.getItem('strudel_master_vol'));
+      let currentVolume = Number.isFinite(savedVol) ? savedVol : 0.8;
+      let isMuted = false;
+      const masterGains = new WeakMap();
+      const gainNodes = [];
+      const origConnect = AudioNode.prototype.connect;
+      const origDisconnect = AudioNode.prototype.disconnect;
+
+      function effectiveVol() {
+        return isMuted ? 0 : currentVolume;
+      }
+
+      function getMasterGain(ctx) {
+        let g = masterGains.get(ctx);
+        if (!g) {
+          g = ctx.createGain();
+          g.gain.value = effectiveVol();
+          origConnect.call(g, ctx.destination);
+          masterGains.set(ctx, g);
+          gainNodes.push({ ctx, g });
+        }
+        return g;
+      }
+
+      AudioNode.prototype.connect = function (dest, ...rest) {
+        if (
+          dest &&
+          this.context &&
+          dest === this.context.destination &&
+          !(typeof OfflineAudioContext !== 'undefined' && this.context instanceof OfflineAudioContext) &&
+          this !== masterGains.get(this.context)
+        ) {
+          const mg = getMasterGain(this.context);
+          origConnect.call(this, mg, ...rest);
+          return dest;
+        }
+        return origConnect.call(this, dest, ...rest);
+      };
+
+      AudioNode.prototype.disconnect = function (...args) {
+        if (args.length > 0 && args[0] && this.context && args[0] === this.context.destination) {
+          const mg = masterGains.get(this.context);
+          if (mg) {
+            const nextArgs = [mg, ...args.slice(1)];
+            return origDisconnect.apply(this, nextArgs);
+          }
+        }
+        return origDisconnect.apply(this, args);
+      };
+
+      function applyGain() {
+        const target = effectiveVol();
+        for (const { ctx, g } of gainNodes) {
+          try {
+            g.gain.setTargetAtTime(target, ctx.currentTime, 0.015);
+          } catch (_) {
+            g.gain.value = target;
+          }
+        }
+      }
+
+      window.__strudelAudio = {
+        getVolume: () => currentVolume,
+        isMuted: () => isMuted,
+        setVolume: (v) => {
+          currentVolume = Math.max(0, Math.min(1.5, Number(v)));
+          if (currentVolume > 0) isMuted = false;
+          localStorage.setItem('strudel_master_vol', String(currentVolume));
+          applyGain();
+        },
+        toggleMute: () => {
+          isMuted = !isMuted;
+          applyGain();
+          return isMuted;
+        }
+      };
+    })();
+  </script>
+  <script src="https://unpkg.com/@strudel/repl@latest"></script>
+  <style>
+    :root {
+      --bg: #0c0e14;
+      --panel: #141824;
+      --panel-2: #10131d;
+      --border: #252c40;
+      --text: #e6ebf5;
+      --muted: #8b95b0;
+      --accent: #38bdf8;
+      --accent-2: #a855f7;
+      --warm: #f59e0b;
+      --danger: #f43f5e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .title-group h1 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: 0.4px;
+    }
+    .title-group p {
+      margin: 3px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .track-tabs {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+      flex-wrap: wrap;
+    }
+    .track-tabs button {
+      font-size: 12px;
+      padding: 5px 11px;
+    }
+    .track-tabs button.active-track {
+      background: #1e293b;
+      border-color: var(--warm);
+      color: #fde68a;
+      font-weight: 600;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .volume-box {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+    }
+    .volume-box button {
+      padding: 3px 7px;
+      font-size: 13px;
+      background: transparent;
+      border: none;
+    }
+    .volume-box button:hover {
+      background: #1d2335;
+    }
+    .volume-box input[type="range"] {
+      width: 105px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .volume-val {
+      font-size: 12px;
+      color: var(--muted);
+      min-width: 36px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    button {
+      background: #1d2335;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 13px;
+      font-size: 13px;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover {
+      background: #273049;
+      border-color: var(--accent);
+    }
+    button.primary {
+      background: linear-gradient(135deg, #0284c7, #7c3aed);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    button.primary:hover {
+      filter: brightness(1.12);
+    }
+    button.danger {
+      border-color: #7f1d1d;
+      color: #fda4af;
+    }
+    button.danger:hover {
+      background: #4c1120;
+      border-color: var(--danger);
+    }
+    button.active {
+      border-color: var(--accent);
+      background: #1a2d47;
+      color: #7dd3fc;
+    }
+
+    /* Timeline / Scrubbable Progress Bar */
+    .transport {
+      background: #111522;
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .transport-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .time-readout {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .time-readout span.dim {
+      color: var(--muted);
+      font-weight: 400;
+    }
+    .bar-readout {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+    }
+    .section-badge {
+      background: #1a2d47;
+      color: #7dd3fc;
+      border: 1px solid #264872;
+      border-radius: 999px;
+      padding: 2px 10px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .scrubber-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      width: 100%;
+    }
+    #seekSlider {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: #232a3e;
+      outline: none;
+      cursor: pointer;
+    }
+    #seekSlider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #38bdf8;
+      border: 2px solid #e0f2fe;
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+      cursor: grab;
+    }
+    #seekSlider::-webkit-slider-thumb:active {
+      cursor: grabbing;
+      transform: scale(1.12);
+    }
+    #seekSlider::-moz-range-thumb {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #38bdf8;
+      border: 2px solid #e0f2fe;
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+      cursor: grab;
+    }
+    .timeline-markers {
+      display: flex;
+      width: 100%;
+      gap: 2px;
+      margin-top: 2px;
+    }
+    .marker-seg {
+      background: #181e2f;
+      border: 1px solid #242d44;
+      border-radius: 4px;
+      padding: 3px 5px;
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s, border-color 0.15s;
+      user-select: none;
+    }
+    .marker-seg:hover {
+      background: #222c45;
+      color: var(--text);
+      border-color: var(--accent);
+    }
+    .marker-seg.current {
+      background: #1b314d;
+      color: #bae6fd;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+
+    .bar {
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      padding: 9px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .sections {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .label {
+      font-size: 12px;
+      color: var(--muted);
+      margin-right: 4px;
+    }
+    .ref-audio {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    audio {
+      height: 30px;
+      max-width: 260px;
+    }
+    #status {
+      font-size: 12px;
+      color: var(--accent);
+    }
+    main {
+      flex: 1;
+      padding: 12px 20px 20px;
+      display: flex;
+      flex-direction: column;
+    }
+    strudel-editor {
+      display: block;
+      width: 100%;
+      flex: 1;
+    }
+    .tips {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    code {
+      background: #1b2131;
+      padding: 2px 5px;
+      border-radius: 4px;
+      color: #93c5fd;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title-group">
+      <h1 id="trackTitle">LATTE AFTERNOON // 86 BPM — Coffee Jazz</h1>
+      <p id="trackSubtitle">自動載入 <code>coffee_jazz_86bpm.js</code>｜F Major｜Acoustic Piano + Jazz Drums + Upright Bass + Vibraphone</p>
+      <div class="track-tabs" id="trackTabs">
+        <button data-track="take5" class="active-track">🎷 FIVE AFTER MIDNIGHT (168 BPM · 5/4 Cool Jazz)</button>
+        <button data-track="jazz">☕ LATTE AFTERNOON (86 BPM Coffee Jazz)</button>
+        <button data-track="dnb">⚡ GRAPHITE (174 BPM Cyberpunk DnB)</button>
+      </div>
+    </div>
+    <div class="controls">
+      <span id="status">初始化 Strudel 引擎中…</span>
+      <div class="volume-box" title="即時調整 Strudel 主音量">
+        <button id="btnMute" type="button" aria-label="靜音">🔊</button>
+        <input id="volSlider" type="range" min="0" max="120" step="1" value="80" />
+        <span id="volVal" class="volume-val">80%</span>
+      </div>
+      <button id="btnPlay" class="primary">▶ 播放 / 更新</button>
+      <button id="btnStop" class="danger">■ 停止</button>
+      <button id="btnReload">↻ 重新讀取檔案</button>
+    </div>
+  </header>
+
+  <!-- Interactive Timeline & Scrubbable Progress Bar -->
+  <section class="transport" aria-label="播放進度條">
+    <div class="transport-top">
+      <div class="time-readout">
+        <span id="curTime">00:00</span> <span class="dim">/</span> <span id="totTime" class="dim">02:58</span>
+      </div>
+      <div class="bar-readout">
+        <span id="curSectionBadge" class="section-badge">Intro</span>
+        <span id="barBeatReadout">Bar 1 / 64 · Beat 1</span>
+      </div>
+    </div>
+    <div class="scrubber-wrap">
+      <input id="seekSlider" type="range" min="0" max="64" step="0.05" value="0" />
+    </div>
+    <div class="timeline-markers" id="timelineMarkers"></div>
+  </section>
+
+  <div class="bar">
+    <div class="sections" id="sectionButtons"></div>
+    <div class="ref-audio" id="refAudioBox" style="display:none;">
+      <span>原曲 A/B 對照：</span>
+      <audio controls preload="metadata" src="./V1_174bpm_carbon_v12.wav"></audio>
+    </div>
+  </div>
+
+  <main>
+    <strudel-editor id="repl">
+      <!--
+      // Loading Strudel track ...
+      -->
+    </strudel-editor>
+    <div class="tips">
+      <span>快捷鍵：編輯器內按 <code>Ctrl + Enter</code> 即時更新播放、<code>Ctrl + .</code> 靜音停止｜進度條可隨時點擊或拖拉跳轉</span>
+      <span id="fileHint">可直接修改本機 <code>coffee_jazz_86bpm.js</code> 後點右上角「重新讀取檔案」</span>
+    </div>
+  </main>
+
+  <script>
+    const TRACKS = {
+      take5: {
+        file: './take_five_style_5_4.js',
+        fileName: 'take_five_style_5_4.js',
+        title: 'FIVE AFTER MIDNIGHT // 168 BPM · 5/4 — Cool Jazz',
+        subtitle: '自動載入 <code>take_five_style_5_4.js</code>｜D Minor · 5/4 拍（3+2）｜Alto Sax + Piano Vamp + Upright Bass + 5/4 Jazz Drums',
+        defaultBpm: 168,
+        defaultBeats: 5,
+        showRefAudio: false,
+        fullTimeline: [
+          { name: 'Intro (Drums→Vamp)', bars: 8 },
+          { name: 'Head A1', bars: 8 },
+          { name: 'Bridge B', bars: 8 },
+          { name: 'Head A2', bars: 8 },
+          { name: 'Sax Solo', bars: 8 },
+          { name: 'Piano Solo', bars: 8 },
+          { name: '5/4 Drum Solo', bars: 8 },
+          { name: 'Finale Head', bars: 8 }
+        ],
+        sections: [
+          { key: 'full', label: '完整 64 小節', tail: null },
+          { key: 'intro', label: 'Intro (鼓獨奏→鋼琴)', tail: `intro._pianoroll()`, timeline: [{ name: 'Intro', bars: 8 }] },
+          { key: 'head', label: '主題 A + Bridge B', tail: `arrange(\n  [8, headA1],\n  [8, bridgeB]\n)._pianoroll()`, timeline: [{ name: 'Head A1', bars: 8 }, { name: 'Bridge B', bars: 8 }] },
+          { key: 'saxSolo', label: '薩克斯風獨奏', tail: `soloSax._pianoroll()`, timeline: [{ name: 'Sax Solo', bars: 8 }] },
+          { key: 'pianoSolo', label: '鋼琴獨奏', tail: `soloPiano._pianoroll()`, timeline: [{ name: 'Piano Solo', bars: 8 }] },
+          { key: 'drumSolo', label: '5/4 爵士鼓獨奏', tail: `soloDrums._pianoroll()`, timeline: [{ name: '5/4 Drum Solo', bars: 8 }] }
+        ]
+      },
+      jazz: {
+        file: './coffee_jazz_86bpm.js',
+        fileName: 'coffee_jazz_86bpm.js',
+        title: 'LATTE AFTERNOON // 86 BPM — Coffee Jazz',
+        subtitle: '自動載入 <code>coffee_jazz_86bpm.js</code>｜F Major · 4/4｜Acoustic Piano + Jazz Drums + Upright Bass + Vibraphone',
+        defaultBpm: 86,
+        defaultBeats: 4,
+        showRefAudio: false,
+        fullTimeline: [
+          { name: 'Intro', bars: 8 },
+          { name: 'Head A', bars: 8 },
+          { name: 'Bridge B', bars: 8 },
+          { name: 'Solo A', bars: 8 },
+          { name: 'Solo B', bars: 8 },
+          { name: 'Bass & Brush', bars: 8 },
+          { name: 'Head A2', bars: 8 },
+          { name: 'Outro', bars: 8 }
+        ],
+        sections: [
+          { key: 'full', label: '完整 64 小節', tail: null },
+          { key: 'intro', label: 'Intro (1–8)', tail: `intro._pianoroll()`, timeline: [{ name: 'Intro', bars: 8 }] },
+          { key: 'head', label: '主旋律 A + B', tail: `arrange(\n  [8, headA1],\n  [8, bridgeB1]\n)._pianoroll()`, timeline: [{ name: 'Head A', bars: 8 }, { name: 'Bridge B', bars: 8 }] },
+          { key: 'solo', label: '鋼琴獨奏 Solo A + B', tail: `arrange(\n  [8, soloA],\n  [8, soloB]\n)._pianoroll()`, timeline: [{ name: 'Solo A', bars: 8 }, { name: 'Solo B', bars: 8 }] },
+          { key: 'bassFeature', label: '低音提琴 & 鼓刷間奏', tail: `bassFeature._pianoroll()`, timeline: [{ name: 'Bass & Brush', bars: 8 }] },
+          { key: 'outro', label: 'Outro 尾奏 (57–64)', tail: `outro._pianoroll()`, timeline: [{ name: 'Outro', bars: 8 }] }
+        ]
+      },
+      dnb: {
+        file: './carbon_style_174bpm.js',
+        fileName: 'carbon_style_174bpm.js',
+        title: 'GRAPHITE // 174 BPM — Local Strudel Player',
+        subtitle: '自動載入 <code>carbon_style_174bpm.js</code>｜F minor / F Phrygian｜Hybrid Melodic Cyberpunk DnB',
+        defaultBpm: 174,
+        defaultBeats: 4,
+        showRefAudio: true,
+        fullTimeline: [
+          { name: 'Intro A', bars: 8 },
+          { name: 'Intro B', bars: 8 },
+          { name: 'Pre', bars: 4 },
+          { name: 'Build 1', bars: 4 },
+          { name: 'Drop 1A', bars: 8 },
+          { name: 'Drop 1B', bars: 8 },
+          { name: 'Break A', bars: 4 },
+          { name: 'Break B', bars: 4 },
+          { name: 'Half-Time', bars: 8 },
+          { name: 'Build 2', bars: 4 },
+          { name: 'Drop 2A', bars: 8 },
+          { name: 'Drop 2B', bars: 8 },
+          { name: 'Drop 2C', bars: 4 },
+          { name: 'Outro A', bars: 4 },
+          { name: 'Outro B', bars: 8 }
+        ],
+        sections: [
+          { key: 'full', label: '完整 92 小節', tail: null },
+          { key: 'intro', label: 'Intro (1–16)', tail: `arrange(\n  [8, introA],\n  [8, introB]\n)._pianoroll()`, timeline: [{ name: 'Intro A', bars: 8 }, { name: 'Intro B', bars: 8 }] },
+          { key: 'drop1', label: 'Build 1 + 8-bit → Drop 1', tail: `arrange(\n  [4, buildup4],\n  [8, drop1A],\n  [8, drop1B]\n)._pianoroll()`, timeline: [{ name: 'Build 1', bars: 4 }, { name: 'Drop 1A', bars: 8 }, { name: 'Drop 1B', bars: 8 }] },
+          { key: 'drop1b', label: 'Drop 1B Euphoric', tail: `drop1B._pianoroll()`, timeline: [{ name: 'Drop 1B', bars: 8 }] },
+          { key: 'interlude', label: 'Breakdown → Half-Time', tail: `arrange(\n  [4, breakdownA],\n  [4, breakdownB],\n  [8, interlude]\n)._pianoroll()`, timeline: [{ name: 'Break A', bars: 4 }, { name: 'Break B', bars: 4 }, { name: 'Half-Time', bars: 8 }] },
+          { key: 'drop2', label: 'Build 2 + 8-bit → Drop 2 高潮', tail: `arrange(\n  [4, buildup4],\n  [8, drop2A],\n  [8, drop2B],\n  [4, drop2C]\n)._pianoroll()`, timeline: [{ name: 'Build 2', bars: 4 }, { name: 'Drop 2A', bars: 8 }, { name: 'Drop 2B', bars: 8 }, { name: 'Drop 2C', bars: 4 }] },
+          { key: 'outro', label: 'Outro (81–92)', tail: `arrange(\n  [4, outroA],\n  [8, outroB]\n)._pianoroll()`, timeline: [{ name: 'Outro A', bars: 4 }, { name: 'Outro B', bars: 8 }] }
+        ]
+      }
+    };
+
+    const statusEl = document.getElementById('status');
+    const replEl = document.getElementById('repl');
+    const trackTitleEl = document.getElementById('trackTitle');
+    const trackSubtitleEl = document.getElementById('trackSubtitle');
+    const fileHintEl = document.getElementById('fileHint');
+    const sectionButtonsEl = document.getElementById('sectionButtons');
+    const refAudioBox = document.getElementById('refAudioBox');
+
+    const seekSlider = document.getElementById('seekSlider');
+    const curTimeEl = document.getElementById('curTime');
+    const totTimeEl = document.getElementById('totTime');
+    const barBeatEl = document.getElementById('barBeatReadout');
+    const curSectionBadge = document.getElementById('curSectionBadge');
+    const timelineMarkersEl = document.getElementById('timelineMarkers');
+
+    let currentTrackKey = 'take5';
+    let currentSectionKey = 'full';
+    let fullSource = '';
+    let baseSource = '';
+    let lastSetCode = '';
+    let editor = null;
+
+    // Transport / Seek state
+    let activeTimeline = [];
+    let totalBars = 64;
+    let activeBpm = 168;
+    let activeBeats = 5;
+    let seekOffset = 0;         // cycles added via .early(seekOffset)
+    let pausedCycle = 0;        // target start cycle when stopped
+    let isScrubbing = false;
+    let fallbackPlaying = false;
+    let fallbackStartMs = 0;
+
+    function fmtTime(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+    }
+
+    function parseMeterFromCode(code, fallbackBpm, fallbackBeats = 4) {
+      const m = code.match(/setcpm\(\s*([0-9.]+)\s*\/\s*([0-9.]+)\s*\)/);
+      if (m) {
+        const bpm = Number(m[1]);
+        const beats = Number(m[2]);
+        if (Number.isFinite(bpm) && bpm > 0 && Number.isFinite(beats) && beats > 0) {
+          return { bpm, beats };
+        }
+      }
+      const m2 = code.match(/setcpm\(\s*([0-9.]+)\s*\)/);
+      if (m2) {
+        const cpm = Number(m2[1]);
+        if (Number.isFinite(cpm) && cpm > 0) return { bpm: cpm * fallbackBeats, beats: fallbackBeats };
+      }
+      return { bpm: fallbackBpm, beats: fallbackBeats };
+    }
+
+    function getEditorCode() {
+      if (editor?.view?.state?.doc) return editor.view.state.doc.toString();
+      if (typeof editor?.code === 'string') return editor.code;
+      return lastSetCode;
+    }
+
+    function isSchedulerPlaying() {
+      const repl = editor?.repl;
+      if (repl?.state && typeof repl.state.started === 'boolean') return repl.state.started;
+      if (repl?.scheduler && typeof repl.scheduler.started === 'boolean') return repl.scheduler.started;
+      return fallbackPlaying;
+    }
+
+    function getRawSchedulerCycle() {
+      const sched = editor?.repl?.scheduler;
+      if (sched && typeof sched.now === 'function') {
+        const n = sched.now();
+        if (Number.isFinite(n)) return n;
+      }
+      if (fallbackPlaying) {
+        const barSec = (60 / activeBpm) * activeBeats;
+        return (performance.now() - fallbackStartMs) / 1000 / barSec;
+      }
+      return 0;
+    }
+
+    function getDisplayCycle() {
+      if (!isSchedulerPlaying()) return pausedCycle;
+      const raw = getRawSchedulerCycle();
+      return ((raw + seekOffset) % totalBars + totalBars) % totalBars;
+    }
+
+    function injectSeekOffset(code, offset) {
+      const clean = ((offset % totalBars) + totalBars) % totalBars;
+      const rounded = Number(clean.toFixed(4));
+      if (!rounded) return code;
+      const idx = code.lastIndexOf('._pianoroll()');
+      if (idx >= 0) {
+        return code.slice(0, idx) + `.early(${rounded})._pianoroll()` + code.slice(idx + '._pianoroll()'.length);
+      }
+      return code + `\nall(x => x.early(${rounded}))\n`;
+    }
+
+    function evaluateWithOffset(code, offset) {
+      if (!editor) return;
+      const tr = TRACKS[currentTrackKey];
+      const meter = parseMeterFromCode(code, tr.defaultBpm, tr.defaultBeats || 4);
+      activeBpm = meter.bpm;
+      activeBeats = meter.beats;
+      const shifted = injectSeekOffset(code, offset);
+      if (editor.repl && typeof editor.repl.evaluate === 'function') {
+        editor.repl.evaluate(shifted, true);
+      } else {
+        // Fallback if repl.evaluate is unavailable
+        editor.setCode(shifted);
+        editor.evaluate();
+      }
+      fallbackPlaying = true;
+      fallbackStartMs = performance.now();
+    }
+
+    function seekToCycle(targetCycle, autoStart = false) {
+      const clamped = Math.max(0, Math.min(totalBars - 0.01, Number(targetCycle)));
+      const playing = isSchedulerPlaying();
+
+      if (playing) {
+        const raw = getRawSchedulerCycle();
+        seekOffset = ((clamped - raw) % totalBars + totalBars) % totalBars;
+        evaluateWithOffset(getEditorCode(), seekOffset);
+        updateProgressUI(clamped);
+        const seg = findSectionAtCycle(clamped);
+        statusEl.textContent = '已跳轉：' + (seg ? seg.name : '') + ' (Bar ' + (Math.floor(clamped) + 1) + ')';
+      } else if (autoStart) {
+        const raw = getRawSchedulerCycle();
+        pausedCycle = clamped;
+        seekOffset = ((clamped - raw) % totalBars + totalBars) % totalBars;
+        evaluateWithOffset(getEditorCode(), seekOffset);
+        updateProgressUI(clamped);
+        const seg = findSectionAtCycle(clamped);
+        statusEl.textContent = '播放中：' + (seg ? seg.name : '') + ' (Bar ' + (Math.floor(clamped) + 1) + ')';
+      } else {
+        pausedCycle = clamped;
+        updateProgressUI(clamped);
+        statusEl.textContent = '已定位至 Bar ' + (Math.floor(clamped) + 1) + '（按「播放」從此處開始）';
+      }
+    }
+
+    function buildTimelineMeta() {
+      const track = TRACKS[currentTrackKey];
+      const sec = track.sections.find(s => s.key === currentSectionKey);
+      const rawSegs = (sec && sec.timeline) ? sec.timeline : track.fullTimeline;
+
+      let cursor = 0;
+      activeTimeline = rawSegs.map(s => {
+        const start = cursor;
+        const end = cursor + s.bars;
+        cursor = end;
+        return { name: s.name, bars: s.bars, start, end };
+      });
+      totalBars = Math.max(1, cursor);
+      const meter = parseMeterFromCode(getEditorCode() || fullSource, track.defaultBpm, track.defaultBeats || 4);
+      activeBpm = meter.bpm;
+      activeBeats = meter.beats;
+
+      seekSlider.min = '0';
+      seekSlider.max = String(totalBars);
+      seekSlider.step = '0.05';
+
+      timelineMarkersEl.innerHTML = activeTimeline.map((seg, idx) =>
+        `<div class="marker-seg" data-start="${seg.start}" data-idx="${idx}" style="flex:${seg.bars}" title="${seg.name}（第 ${seg.start + 1}–${seg.end} 小節，點擊直接跳轉）">${seg.name}</div>`
+      ).join('');
+
+      updateProgressUI(0);
+    }
+
+    function findSectionAtCycle(cyc) {
+      for (let i = 0; i < activeTimeline.length; i++) {
+        if (cyc >= activeTimeline[i].start && cyc < activeTimeline[i].end) {
+          return { ...activeTimeline[i], idx: i };
+        }
+      }
+      const last = activeTimeline[activeTimeline.length - 1];
+      return last ? { ...last, idx: activeTimeline.length - 1 } : null;
+    }
+
+    function updateProgressUI(cyc) {
+      const safeCyc = Math.max(0, Math.min(totalBars, cyc));
+      const barSec = (60 / activeBpm) * activeBeats;
+      const totSec = totalBars * barSec;
+      const curSec = safeCyc * barSec;
+
+      curTimeEl.textContent = fmtTime(curSec);
+      totTimeEl.textContent = fmtTime(totSec);
+
+      const barNum = Math.min(totalBars, Math.floor(safeCyc) + 1);
+      const beatNum = Math.floor((safeCyc % 1) * activeBeats) + 1;
+      barBeatEl.textContent = `Bar ${barNum} / ${totalBars} · Beat ${beatNum} (${activeBeats}/4)`;
+
+      if (!isScrubbing) {
+        seekSlider.value = safeCyc.toFixed(2);
+      }
+
+      const pct = (safeCyc / totalBars) * 100;
+      seekSlider.style.background = `linear-gradient(to right, #38bdf8 0%, #a855f7 ${pct}%, #232a3e ${pct}%, #232a3e 100%)`;
+
+      const seg = findSectionAtCycle(safeCyc);
+      if (seg) {
+        curSectionBadge.textContent = seg.name;
+        const nodes = timelineMarkersEl.children;
+        for (let i = 0; i < nodes.length; i++) {
+          nodes[i].classList.toggle('current', i === seg.idx);
+        }
+      }
+    }
+
+    function startAnimationLoop() {
+      function tick() {
+        if (!isScrubbing && isSchedulerPlaying()) {
+          updateProgressUI(getDisplayCycle());
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    }
+
+    function renderSectionButtons() {
+      const track = TRACKS[currentTrackKey];
+      sectionButtonsEl.innerHTML = '<span class="label">段落循環：</span>' + track.sections.map(s =>
+        `<button data-sec="${s.key}" class="${s.key === currentSectionKey ? 'active' : ''}">${s.label}</button>`
+      ).join('');
+    }
+
+    async function loadTrack(trackKey, autoPlay = false) {
+      currentTrackKey = trackKey;
+      currentSectionKey = 'full';
+      seekOffset = 0;
+      pausedCycle = 0;
+      const track = TRACKS[trackKey];
+
+      trackTitleEl.textContent = track.title;
+      trackSubtitleEl.innerHTML = track.subtitle;
+      fileHintEl.innerHTML = '可直接修改本機 <code>' + track.fileName + '</code> 後點右上角「重新讀取檔案」';
+      refAudioBox.style.display = track.showRefAudio ? 'flex' : 'none';
+
+      document.querySelectorAll('#trackTabs button').forEach(b => {
+        b.classList.toggle('active-track', b.dataset.track === trackKey);
+      });
+
+      const res = await fetch(track.file + '?t=' + Date.now());
+      if (!res.ok) throw new Error('無法讀取 ' + track.fileName + ' (' + res.status + ')');
+      fullSource = await res.text();
+      const idx = fullSource.lastIndexOf('\narrange(');
+      baseSource = idx >= 0 ? fullSource.slice(0, idx) : fullSource;
+
+      renderSectionButtons();
+      applySection('full', autoPlay);
+    }
+
+    function waitForEditor() {
+      return new Promise((resolve) => {
+        const timer = setInterval(() => {
+          if (replEl && replEl.editor) {
+            clearInterval(timer);
+            resolve(replEl.editor);
+          }
+        }, 100);
+      });
+    }
+
+    function applySection(secKey, autoPlay = false) {
+      if (!editor) return;
+      currentSectionKey = secKey;
+      seekOffset = 0;
+      pausedCycle = 0;
+      const track = TRACKS[currentTrackKey];
+      const sec = track.sections.find(s => s.key === secKey) || track.sections[0];
+
+      const code = !sec.tail
+        ? fullSource
+        : baseSource + '\n\n// --- 段落試聽: ' + sec.label + ' ---\n' + sec.tail + '\n';
+
+      lastSetCode = code;
+      editor.setCode(code);
+      buildTimelineMeta();
+
+      document.querySelectorAll('#sectionButtons button').forEach(b => {
+        b.classList.toggle('active', b.dataset.sec === secKey);
+      });
+      if (autoPlay) {
+        if (isSchedulerPlaying()) {
+          const raw = getRawSchedulerCycle();
+          seekOffset = ((-raw) % totalBars + totalBars) % totalBars;
+          evaluateWithOffset(code, seekOffset);
+        } else {
+          evaluateWithOffset(code, 0);
+        }
+        statusEl.textContent = '播放中：' + sec.label + '（' + activeBpm + ' BPM）';
+      }
+    }
+
+    async function boot() {
+      try {
+        editor = await waitForEditor();
+        await loadTrack('take5', false);
+        startAnimationLoop();
+        statusEl.textContent = '就緒 — 點擊「播放」開始，或拖拉進度條從任意小節開始';
+      } catch (err) {
+        statusEl.textContent = '錯誤：' + err.message;
+        console.error(err);
+      }
+    }
+
+    // Play / Stop / Reload
+    document.getElementById('btnPlay').addEventListener('click', () => {
+      if (!editor) return;
+      const code = getEditorCode();
+      if (isSchedulerPlaying()) {
+        // Keep current playback position when updating code live
+        evaluateWithOffset(code, seekOffset);
+      } else {
+        const raw = getRawSchedulerCycle();
+        seekOffset = ((pausedCycle - raw) % totalBars + totalBars) % totalBars;
+        evaluateWithOffset(code, seekOffset);
+      }
+      statusEl.textContent = '播放中（' + activeBpm + ' BPM）';
+    });
+
+    document.getElementById('btnStop').addEventListener('click', () => {
+      if (!editor) return;
+      editor.stop();
+      fallbackPlaying = false;
+      seekOffset = 0;
+      pausedCycle = 0;
+      updateProgressUI(0);
+      statusEl.textContent = '已停止';
+    });
+
+    document.getElementById('btnReload').addEventListener('click', async () => {
+      try {
+        const prevSec = currentSectionKey;
+        const wasPlaying = isSchedulerPlaying();
+        await loadTrack(currentTrackKey, false);
+        applySection(prevSec, wasPlaying);
+        statusEl.textContent = '已重新讀取 ' + TRACKS[currentTrackKey].fileName;
+      } catch (err) {
+        statusEl.textContent = '重讀失敗：' + err.message;
+      }
+    });
+
+    // Track switcher
+    document.getElementById('trackTabs').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-track]');
+      if (!btn || btn.dataset.track === currentTrackKey) return;
+      try {
+        if (editor) {
+          editor.stop();
+          fallbackPlaying = false;
+        }
+        await loadTrack(btn.dataset.track, true);
+      } catch (err) {
+        statusEl.textContent = '切換失敗：' + err.message;
+      }
+    });
+
+    // Section loop buttons
+    sectionButtonsEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-sec]');
+      if (!btn) return;
+      applySection(btn.dataset.sec, true);
+    });
+
+    // Scrubbable progress bar events
+    seekSlider.addEventListener('pointerdown', () => {
+      isScrubbing = true;
+    });
+    seekSlider.addEventListener('input', () => {
+      isScrubbing = true;
+      updateProgressUI(Number(seekSlider.value));
+    });
+    seekSlider.addEventListener('change', () => {
+      const target = Number(seekSlider.value);
+      isScrubbing = false;
+      seekToCycle(target, false);
+    });
+    window.addEventListener('pointerup', () => {
+      if (isScrubbing) {
+        isScrubbing = false;
+      }
+    });
+
+    // Clickable section markers on timeline (jumps straight to bar and starts playing)
+    timelineMarkersEl.addEventListener('click', (e) => {
+      const seg = e.target.closest('.marker-seg');
+      if (!seg) return;
+      const startBar = Number(seg.dataset.start);
+      seekToCycle(startBar, true);
+    });
+
+    // Volume controls
+    const volSlider = document.getElementById('volSlider');
+    const volVal = document.getElementById('volVal');
+    const btnMute = document.getElementById('btnMute');
+
+    function syncVolumeUI() {
+      const pct = Math.round(window.__strudelAudio.getVolume() * 100);
+      const muted = window.__strudelAudio.isMuted() || pct === 0;
+      volSlider.value = String(Math.min(120, pct));
+      volVal.textContent = muted ? '0%' : pct + '%';
+      btnMute.textContent = muted ? '🔇' : (pct < 45 ? '🔉' : '🔊');
+    }
+
+    volSlider.addEventListener('input', () => {
+      window.__strudelAudio.setVolume(Number(volSlider.value) / 100);
+      syncVolumeUI();
+    });
+
+    btnMute.addEventListener('click', () => {
+      window.__strudelAudio.toggleMute();
+      syncVolumeUI();
+    });
+
+    // Keep progress synced if user presses Ctrl+Enter / Ctrl+. inside the editor
+    replEl.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        seekOffset = 0;
+        pausedCycle = 0;
+        const tr = TRACKS[currentTrackKey];
+        const meter = parseMeterFromCode(getEditorCode(), tr.defaultBpm, tr.defaultBeats || 4);
+        activeBpm = meter.bpm;
+        activeBeats = meter.beats;
+        fallbackPlaying = true;
+        fallbackStartMs = performance.now();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '.') {
+        fallbackPlaying = false;
+        seekOffset = 0;
+        pausedCycle = 0;
+        updateProgressUI(0);
+      }
+    }, true);
+
+    syncVolumeUI();
+    boot();
+  </script>
+</body>
+</html>
